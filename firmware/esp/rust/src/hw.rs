@@ -29,6 +29,10 @@ extern "C" {
         err: *mut *const c_char,
     ) -> c_int;
     fn wasmos_hw_http_free(h: u32);
+    fn wasmos_hw_audio_play(url: *const c_char) -> c_int;
+    fn wasmos_hw_audio_stop();
+    fn wasmos_hw_audio_set_volume(percent: c_int);
+    fn wasmos_hw_audio_take_ended(err: *mut u8, cap: usize) -> c_int;
     fn wasmos_hw_file_read(name: *const c_char, buf: *mut *mut u8, len: *mut usize) -> c_int;
     fn wasmos_hw_file_write(name: *const c_char, buf: *const u8, len: usize) -> c_int;
     fn wasmos_hw_net_status(buf: *mut u8, cap: usize) -> c_int;
@@ -126,6 +130,34 @@ pub fn http_poll(h: u32) -> HttpPoll {
 
 pub fn http_free(h: u32) {
     unsafe { wasmos_hw_http_free(h) }
+}
+
+/// 再生を始める（今の再生は置き換える）。音声が使えなければ false
+pub fn audio_play(url: &str) -> bool {
+    let u = cstr(url);
+    unsafe { wasmos_hw_audio_play(u.as_ptr().cast()) == 0 }
+}
+
+pub fn audio_stop() {
+    unsafe { wasmos_hw_audio_stop() }
+}
+
+/// 音量 0..=100
+pub fn audio_set_volume(percent: u8) {
+    unsafe { wasmos_hw_audio_set_volume(percent.min(100) as c_int) }
+}
+
+/// 再生が終わっていれば 1 回だけ返す（Ok: 最後まで鳴った / Err: 失敗の理由）
+pub fn audio_take_ended() -> Option<Result<(), String>> {
+    let mut buf = [0u8; 128];
+    match unsafe { wasmos_hw_audio_take_ended(buf.as_mut_ptr(), buf.len()) } {
+        1 => Some(Ok(())),
+        2 => {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            Some(Err(String::from_utf8_lossy(&buf[..end]).into()))
+        }
+        _ => None,
+    }
 }
 
 pub fn file_read(name: &str) -> Option<Vec<u8>> {

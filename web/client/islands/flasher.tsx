@@ -324,9 +324,11 @@ export const Flasher = clientEntry(
             </form>
             <h3 mix={h3Style}>非公開ソース</h3>
             <p mix={mutedStyle}>
-              ランチャーは、ここで登録した URL の manifest.json にある schedule
-              の時刻（現地時刻）を過ぎたアプリを 1 日 1
-              回起動します。保存すると次の確認（数分以内）から効きます。
+              ここで登録した URL の manifest.json にあるアプリは、本体の
+              update（起動後の自動確認を含む）で公開アプリと一緒に入ります（id
+              が重なったら公開側）。ランチャーは、その schedule
+              の時刻（現地時刻）を過ぎたアプリを 1 日 1 回起動します。保存したら
+              update を送ってください。
             </p>
             <form
               mix={[

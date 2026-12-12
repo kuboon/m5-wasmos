@@ -33,6 +33,16 @@ int wasmos_hw_http_poll(uint32_t handle, int *status, const uint8_t **body, size
                         const char **err);
 void wasmos_hw_http_free(uint32_t handle);
 
+// 音声（MP3 を url から取得しながら再生。別タスクで実行し、同時に 1 本だけ）。
+// play は今の再生を置き換える。0: 受け付けた / 負: 音声が使えない（コーデックの初期化に失敗など）
+int wasmos_hw_audio_play(const char *url);
+// 止める。止めたぶん（と play で置き換えたぶん）の終わりは take_ended で返さない
+void wasmos_hw_audio_stop(void);
+// 音量 0..100（次に書くときにコーデックへ反映する）
+void wasmos_hw_audio_set_volume(int percent);
+// 0: なし / 1: 最後まで鳴った / 2: 取得・デコードに失敗して止まった（err に理由）。読むと消える
+int wasmos_hw_audio_take_ended(char *err, size_t cap);
+
 // アプリ保存領域（SPIFFS /apps）。read の buf は wasmos_hw_free で解放
 int wasmos_hw_file_read(const char *name, uint8_t **buf, size_t *len);  // 0: OK
 int wasmos_hw_file_write(const char *name, const uint8_t *buf, size_t len);  // 0: OK
