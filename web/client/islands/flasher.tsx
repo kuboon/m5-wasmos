@@ -4,7 +4,7 @@
  * 1. 書き込み: esptool-js で `firmware/m5-wasmos.bin`（merge-bin 済み）を書く。
  *    merge-bin はパーティションの隙間を 0xFF で埋めるので、丸ごと 0x0 に書くと
  *    NVS（Wi-Fi の設定）が消える。NVS と phy_init の範囲を飛ばして 2 つに分けて書く
- * 2. コンソール: 起動ログを表示し、Wi-Fi（2 か所）の登録や update を送る
+ * 2. コンソール: 起動ログを表示し、Wi-Fi（2 か所）や非公開ソースの登録、update を送る
  *
  * 2 つは同じシリアルポートを使うので同時には開けない。
  */
@@ -56,6 +56,8 @@ export const Flasher = clientEntry(
     let ssid = "";
     let pass = "";
     let command = "";
+    let privateBase = "";
+    let utcOffset = String(DEFAULT_UTC_OFFSET);
 
     const log = (text: string) => {
       lines.push(...text.split("\n"));
@@ -320,6 +322,76 @@ export const Flasher = clientEntry(
                 保存
               </button>
             </form>
+            <h3 mix={h3Style}>非公開ソース</h3>
+            <p mix={mutedStyle}>
+              ランチャーは、ここで登録した URL の manifest.json にある schedule
+              の時刻（現地時刻）を過ぎたアプリを 1 日 1
+              回起動します。保存すると次の確認（数分以内）から効きます。
+            </p>
+            <form
+              mix={[
+                formStyle,
+                on("submit", (e) => {
+                  e.preventDefault();
+                  const base = normalizeBase(privateBase);
+                  if (!base) return;
+                  send(["private", base, utcOffset].join("\t"));
+                }),
+              ]}
+            >
+              <label>
+                base URL
+                <input
+                  type="url"
+                  mix={[
+                    inputStyle,
+                    on("input", (e) => {
+                      privateBase = value(e);
+                    }),
+                  ]}
+                  defaultValue=""
+                  placeholder="https://example.com/wasmos/"
+                  autocomplete="off"
+                />
+              </label>
+              <label>
+                時差
+                <select
+                  mix={[
+                    inputStyle,
+                    on("change", (e) => {
+                      utcOffset = value(e);
+                    }),
+                  ]}
+                >
+                  {UTC_OFFSETS.map((m) => (
+                    <option
+                      value={String(m)}
+                      selected={m === DEFAULT_UTC_OFFSET}
+                    >
+                      {formatOffset(m)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button type="submit" mix={[buttonStyle, primaryStyle]}>
+                保存
+              </button>
+            </form>
+            <div mix={rowStyle}>
+              <button
+                type="button"
+                mix={[buttonStyle, on("click", () => send("private"))]}
+              >
+                非公開ソースの状態
+              </button>
+              <button
+                type="button"
+                mix={[buttonStyle, on("click", () => send("private\tclear"))]}
+              >
+                非公開ソースを消去
+              </button>
+            </div>
             <form
               mix={[
                 rowStyle,
@@ -350,6 +422,27 @@ export const Flasher = clientEntry(
   },
 );
 
+/** 時差の既定（日本時間、分） */
+const DEFAULT_UTC_OFFSET = 9 * 60;
+/** 時差の選択肢（分）。-12:00 から +14:00 まで 30 分刻み（+05:45 などはコンソールから private コマンドで送る） */
+const UTC_OFFSETS = Array.from({ length: 53 }, (_, i) => -12 * 60 + i * 30);
+
+/** 分 → "UTC+09:00" */
+function formatOffset(min: number): string {
+  const sign = min < 0 ? "-" : "+";
+  const abs = Math.abs(min);
+  const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const mm = String(abs % 60).padStart(2, "0");
+  return `UTC${sign}${hh}:${mm}`;
+}
+
+/** 前後の空白を落とし、末尾を `/` にそろえる（ランチャーは `<base>manifest.json` を取る） */
+function normalizeBase(url: string): string {
+  const s = url.trim();
+  if (!s) return "";
+  return s.endsWith("/") ? s : s + "/";
+}
+
 const wrapStyle = css({ display: "grid", gap: "1.25rem" });
 const boxStyle = css({
   padding: "1.25rem",
@@ -358,6 +451,7 @@ const boxStyle = css({
   background: color.card,
 });
 const h2Style = css({ marginTop: 0 });
+const h3Style = css({ marginBottom: "0.25rem", fontSize: "1rem" });
 const mutedStyle = css({ color: color.muted, fontSize: "0.9rem" });
 const rowStyle = css({
   display: "flex",

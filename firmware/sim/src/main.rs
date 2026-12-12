@@ -11,7 +11,12 @@
 //!   wait <ms>              tick を回す
 //!   mock <url-prefix> <file>   HTTP 応答を差し替え（その URL で始まるリクエストに file の中身を 200 で返す）
 //!   battery <mV> <mA>      電池の状態を差し替え（2 セル。mA は + が充電）。既定は電池なし
+//!   wall <epoch-ms>        時刻を合わせる（既定は未同期）
+//!   store <app> <key> <value>  storage に文字列を置く（アプリの設定を前もって入れる）
+//!   audioend [error...]    再生中の音声を終わらせる（引数があればその文言で失敗させる）
 //!   shot <file.png>        画面を保存
+//!
+//! 音声は鳴らさず、play / stop / 音量をログに出すだけ
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -32,6 +37,11 @@ struct Sim {
     storage: HashMap<(String, String), Vec<u8>>,
     /// present で送った画素数の累計（実機ではパネルへの転送量に当たる）
     presented: u64,
+    /// `wall` で合わせた時刻（その時点の epoch ms と now_ms）
+    wall: Option<(u64, u64)>,
+    /// 再生中の url（鳴らさない）
+    audio: Option<String>,
+    audio_ended: Option<Result<(), String>>,
 }
 
 impl Platform for Sim {
@@ -42,7 +52,24 @@ impl Platform for Sim {
         self.start.elapsed().as_millis() as u64
     }
     fn wall_ms(&self) -> Option<u64> {
-        None
+        self.wall.map(|(wall, at)| wall + (self.now_ms() - at))
+    }
+    fn audio_play(&mut self, url: &str) -> Result<(), String> {
+        println!("audio: play {url}");
+        self.audio = Some(url.into());
+        self.audio_ended = None;
+        Ok(())
+    }
+    fn audio_stop(&mut self) {
+        if let Some(url) = self.audio.take() {
+            println!("audio: stop {url}");
+        }
+    }
+    fn audio_set_volume(&mut self, percent: u8) {
+        println!("audio: volume {percent}");
+    }
+    fn audio_take_ended(&mut self) -> Option<Result<(), String>> {
+        self.audio_ended.take()
     }
     fn battery(&mut self) -> Option<Battery> {
         self.battery
@@ -139,6 +166,9 @@ fn main() -> wasmtime::Result<()> {
         battery: None,
         presented: 0,
         storage: HashMap::new(),
+        wall: None,
+        audio: None,
+        audio_ended: None,
     };
     let engine = wasmos_host::engine::engine_for("pulley64")?;
     let mut rt = Runtime::with_engine(engine, sim, FONT, &launcher)?;
@@ -204,6 +234,27 @@ fn main() -> wasmtime::Result<()> {
                     current_ma: n(2),
                     cells: 2,
                 });
+            }
+            Some("wall") => {
+                let p = rt.platform();
+                p.wall = Some((w[1].parse().unwrap(), p.now_ms()));
+            }
+            Some("store") => {
+                let value = w[3..].join(" ").into_bytes();
+                rt.platform()
+                    .storage
+                    .insert((w[1].to_string(), w[2].to_string()), value);
+            }
+            Some("audioend") => {
+                let p = rt.platform();
+                if let Some(url) = p.audio.take() {
+                    println!("audio: ended {url}");
+                    p.audio_ended = Some(if w.len() > 1 {
+                        Err(w[1..].join(" "))
+                    } else {
+                        Ok(())
+                    });
+                }
             }
             Some("shot") => {
                 let p = rt.platform();

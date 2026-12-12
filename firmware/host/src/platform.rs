@@ -82,6 +82,20 @@ pub trait Platform: 'static {
         Err("storage is not available".into())
     }
 
+    /// 音声（MP3）の再生を始める。今の再生は置き換える。取得・デコードはプラットフォームの
+    /// 仕事で、アプリの切り替えとは関係なく続ける。既定は音声なし
+    fn audio_play(&mut self, _url: &str) -> Result<(), String> {
+        Err("audio is not available".into())
+    }
+    /// 再生を止める（止めたぶんは `audio_take_ended` で返さない）
+    fn audio_stop(&mut self) {}
+    /// 音量 0..=100
+    fn audio_set_volume(&mut self, _percent: u8) {}
+    /// 再生が終わった（Ok）・失敗して止まった（Err）ら 1 回だけ返す
+    fn audio_take_ended(&mut self) -> Option<Result<(), String>> {
+        None
+    }
+
     /// HTTP を非同期に開始してハンドルを返す。TLS はプラットフォームが担当
     fn http_start(&mut self, req: HttpRequest) -> u32;
     /// 完了（成功・失敗とも）していれば true

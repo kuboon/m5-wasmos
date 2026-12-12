@@ -9,7 +9,7 @@ use wasmtime::{format_err, Result};
 use crate::bindings::wasi::clocks::monotonic_clock;
 use crate::bindings::wasi::http::{outgoing_handler, types as ht};
 use crate::bindings::wasi::io::{error as ioe, poll, streams};
-use crate::bindings::wasmos::os::{gfx, storage, system, types as ost};
+use crate::bindings::wasmos::os::{audio, gfx, storage, system, types as ost};
 use crate::http::*;
 use crate::platform::{HttpRequest, Platform};
 use crate::render::{HEIGHT, WIDTH};
@@ -133,6 +133,47 @@ impl<P: Platform> storage::Host for State<P> {
         }
         let app = self.current.clone();
         Ok(self.p.storage_set(&app, &key, value))
+    }
+}
+
+// --- audio -------------------------------------------------------------------
+
+/// 再生する url の長さの上限（ログやプラットフォームのバッファを守る）
+const AUDIO_URL_MAX: usize = 2048;
+
+impl<P: Platform> audio::Host for State<P> {
+    fn play(&mut self, url: String) -> Result<core::result::Result<(), String>> {
+        if url.len() > AUDIO_URL_MAX {
+            return Ok(Err("url too long".to_string()));
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Ok(Err(alloc::format!("unsupported url: {url}")));
+        }
+        // 置き換える前の再生の終わりは知らせない
+        self.p.audio_stop();
+        let _ = self.p.audio_take_ended();
+        self.p.audio_set_volume(self.audio_volume);
+        let r = self.p.audio_play(&url);
+        self.audio_url = r.is_ok().then_some(url);
+        Ok(r)
+    }
+    fn stop(&mut self) -> Result<()> {
+        if self.audio_url.take().is_some() {
+            self.p.audio_stop();
+            let _ = self.p.audio_take_ended();
+        }
+        Ok(())
+    }
+    fn set_volume(&mut self, percent: u8) -> Result<()> {
+        self.audio_volume = percent.min(100);
+        self.p.audio_set_volume(self.audio_volume);
+        Ok(())
+    }
+    fn volume(&mut self) -> Result<u8> {
+        Ok(self.audio_volume)
+    }
+    fn playing(&mut self) -> Result<Option<String>> {
+        Ok(self.audio_url.clone())
     }
 }
 

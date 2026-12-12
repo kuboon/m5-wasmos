@@ -3,7 +3,7 @@
 // - 画面・タッチ: espressif/m5stack_tab5 BSP（LVGL は使わない）
 // - Wi-Fi: ESP32-C6 を esp_hosted / esp_wifi_remote 経由で使う。2 つまで保存し、
 //          つながる方に自動で接続する（自宅 / テザリングの切り替え）
-// - 設定: USB シリアルのコマンド（wifi / update / reboot など）。help で一覧
+// - 設定: USB シリアルのコマンド（wifi / private / update / reboot など）。help で一覧
 // - アプリ: SPIFFS（パーティション "apps"）に manifest.json と <id>.cwasm を置く
 
 #include <stdio.h>
@@ -561,11 +561,39 @@ void wasmos_hw_http_free(uint32_t handle) {
 //   wifi                     保存済み一覧
 //   wifi <0|1> <ssid> [pass] 保存（0: 自宅, 1: テザリング など。0 を先に試す）
 //   wifi <0|1> clear         消去
+//   private                  非公開ソースの設定を表示
+//   private <base-url> [min] 非公開ソースの base URL（と UTC からの時差・分）を保存
+//   private clear            非公開ソースを消去（時差はそのまま）
 //   update                   アプリを更新
 //   power                    充電の設定と電池の電圧・電流
 //   reboot
 //
 // SSID に空白がある（"xxx の iPhone" など）ときはタブ区切りで送る。サイトの書き込みページはそうする
+//
+// private はランチャーの storage（`<app>~<key>` のファイル。firmware/esp/rust/src/platform.rs の
+// storage_file）に直接書く。ランチャーは確認のたびに storage から読み直すので、次の確認から効く
+// （manifest の取り直しは数分おきなので、すぐ試すならランチャーを開き直す）。1 行は 200 バイトまで。Rust 側の storage_set はメモリに溜めて flush_storage で書くが、ランチャーは
+// この 2 つのキーを storage_set しないので上書きされることはない。SPIFFS の VFS はロックを
+// 持つので、Rust のタスクがほかのファイルを書いている最中でも壊れない
+
+#define PRIVATE_BASE_FILE "launcher~private_base"
+#define PRIVATE_OFFSET_FILE "launcher~utc_offset"
+
+// storage のファイルを文字列で表示する（無い・空なら "(none)"）
+static void print_storage_str(const char *label, const char *name) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (wasmos_hw_file_read(name, &buf, &len) == 0 && len > 0) {
+        printf("%s: %.*s\n", label, (int)len, (const char *)buf);
+    } else {
+        printf("%s: (none)\n", label);
+    }
+    if (buf) wasmos_hw_free(buf);
+}
+
+static int write_storage_str(const char *name, const char *value) {
+    return wasmos_hw_file_write(name, (const uint8_t *)value, strlen(value));
+}
 
 static void console_init(void) {
     // stdin をブロッキングで読めるように USB Serial/JTAG のドライバを入れる
@@ -607,6 +635,30 @@ static void console_task(void *arg) {
             } else {
                 printf("usage: wifi <0|1> <ssid> [password] | wifi <0|1> clear\n");
             }
+        } else if (!strcmp(argv[0], "private")) {
+            if (argc == 1) {
+                print_storage_str("private base", PRIVATE_BASE_FILE);
+                print_storage_str("utc offset (min)", PRIVATE_OFFSET_FILE);
+            } else if (!strcmp(argv[1], "clear")) {
+                if (write_storage_str(PRIVATE_BASE_FILE, "") == 0) {
+                    printf("private cleared\n");
+                } else {
+                    printf("private: write failed\n");
+                }
+            } else {
+                // 時差は分の 10 進（-720..840）。ランチャーは読めなければ既定の +540 を使う
+                char *end = NULL;
+                long offset = argc > 2 ? strtol(argv[2], &end, 10) : 0;
+                if (argc > 2 && (end == argv[2] || *end || offset < -720 || offset > 840)) {
+                    printf("usage: private <base-url> [utc-offset-min] | private clear\n");
+                } else if (write_storage_str(PRIVATE_BASE_FILE, argv[1]) != 0 ||
+                           (argc > 2 && write_storage_str(PRIVATE_OFFSET_FILE, argv[2]) != 0)) {
+                    printf("private: write failed\n");
+                } else {
+                    printf("private saved: %s\n", argv[1]);
+                    if (argc > 2) printf("utc offset saved: %ld\n", offset);
+                }
+            }
         } else if (!strcmp(argv[0], "update")) {
             s_update_requested = true;
             printf("update requested\n");
@@ -615,7 +667,7 @@ static void console_task(void *arg) {
         } else if (!strcmp(argv[0], "reboot")) {
             esp_restart();
         } else {
-            printf("commands: wifi, update, power, reboot\n");
+            printf("commands: wifi, private, update, power, reboot\n");
         }
     }
 }

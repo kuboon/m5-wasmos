@@ -5,6 +5,7 @@
  * - 前面のアプリは常に 1 つ。launch / exit はコールバックが返ってから切り替える
  * - 画面上端からの下スワイプはシステムジェスチャ（ランチャーへ戻る）でアプリには渡さない
  * - アプリが trap したらログを出してランチャーへ戻る
+ * - 音声（audio）は Host が持つので、アプリを切り替えても鳴り続ける。終わりは前面のアプリに届く
  */
 
 import { createWasiHttp } from "./wasi_http.ts";
@@ -26,6 +27,8 @@ export interface ManifestApp {
   sha256: string;
   size: number;
   sim: string;
+  /** 毎日この時刻（"HH:MM"、端末の現地時刻）にランチャーが起動する */
+  schedule?: string;
 }
 
 export interface Manifest {
@@ -44,7 +47,11 @@ type AppEvent =
   | { tag: "frame"; val: bigint }
   | { tag: "timer"; val: number }
   | { tag: "io" }
-  | { tag: "image-ready"; val: number };
+  | { tag: "image-ready"; val: number }
+  | {
+    tag: "audio-ended";
+    val: { tag: "ok"; val: undefined } | { tag: "err"; val: string };
+  };
 
 interface AppExports {
   init(args: string): void;
@@ -125,6 +132,11 @@ export class Host {
   #pendingTouches: Touch[] = [];
   #touchFlushScheduled = false;
 
+  /** 再生はアプリではなくホストの持ち物（アプリを切り替えても止めない） */
+  #audio: HTMLAudioElement | null = null;
+  #audioUrl = "";
+  #audioVolume = 60;
+
   constructor(opts: HostOptions) {
     this.canvas = opts.canvas;
     this.canvas.width = SCREEN_W;
@@ -153,6 +165,55 @@ export class Host {
     if (this.#session?.app.id === this.manifest.launcher) return;
     this.#log("system: home");
     this.#switch(this.manifest.launcher, "");
+  }
+
+  // --- 音声 ------------------------------------------------------------------
+
+  #audioPlay(url: string, log: (m: string) => void) {
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      throw { payload: `bad url: ${url}` };
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw { payload: `unsupported url: ${url}` };
+    }
+    this.#audioStop();
+    const audio = new Audio(url);
+    audio.volume = this.#audioVolume / 100;
+    this.#audio = audio;
+    this.#audioUrl = url;
+    // 置き換えた・止めた再生の終わりは知らせない（this.#audio が自分のときだけ）
+    const end = (result: AppEvent & { tag: "audio-ended" }) => {
+      if (this.#audio !== audio) return;
+      this.#audio = null;
+      // 前面のアプリに届ける（頼んだアプリが終わっていてもよい）
+      if (this.#session) this.#post(this.#session, result);
+    };
+    audio.addEventListener(
+      "ended",
+      () => end({ tag: "audio-ended", val: { tag: "ok", val: undefined } }),
+    );
+    audio.addEventListener("error", () => {
+      const msg = audio.error?.message || `media error ${audio.error?.code}`;
+      log(`audio: ${msg}`);
+      end({ tag: "audio-ended", val: { tag: "err", val: msg } });
+    });
+    audio.play().catch((e) => {
+      // 自動再生の制限など。始められなかったので終わったことにする
+      log(`audio: ${e}`);
+      end({ tag: "audio-ended", val: { tag: "err", val: String(e) } });
+    });
+  }
+
+  #audioStop() {
+    const audio = this.#audio;
+    if (!audio) return;
+    this.#audio = null;
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
   }
 
   get currentApp(): ManifestApp | undefined {
@@ -376,16 +437,31 @@ export class Host {
       },
     };
 
+    const audio = {
+      play: (url: string) => {
+        log(`audio: play ${url}`);
+        this.#audioPlay(url, log);
+      },
+      stop: () => this.#audioStop(),
+      setVolume: (percent: number) => {
+        this.#audioVolume = Math.min(percent, 100);
+        if (this.#audio) this.#audio.volume = this.#audioVolume / 100;
+      },
+      volume: () => this.#audioVolume,
+      playing: () => this.#audio ? this.#audioUrl : undefined,
+    };
+
     const all: Record<string, unknown> = {
       ...s.http.imports,
       "wasmos:os/types": {},
       "wasmos:os/gfx": gfx,
       "wasmos:os/system": system,
       "wasmos:os/storage": storage,
+      "wasmos:os/audio": audio,
     };
     // jco はバージョン付き / 無しのどちらの名前でも引くことがあるので両方置く
     for (const [k, v] of Object.entries({ ...all })) {
-      all[`${k}@${k.startsWith("wasmos:") ? "0.4.0" : "0.2.3"}`] = v;
+      all[`${k}@${k.startsWith("wasmos:") ? "0.5.0" : "0.2.3"}`] = v;
     }
     return all;
   }

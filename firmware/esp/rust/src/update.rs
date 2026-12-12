@@ -37,6 +37,10 @@ pub struct App {
     pub cwasm: String,
     #[serde(rename = "cwasmSha256")]
     pub cwasm_sha256: String,
+    /// 毎日この時刻（"HH:MM"）にランチャーが起動する。読むのはランチャーで、本体は使わない
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub schedule: Option<String>,
 }
 
 impl App {

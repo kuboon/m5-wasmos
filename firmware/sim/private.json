@@ -1,0 +1,8 @@
+{
+  "abi": "wasmos:os@0.5.0",
+  "apps": [
+    { "id": "not-installed", "name": "Missing", "schedule": "00:00" },
+    { "id": "later", "name": "Later", "schedule": "23:59" },
+    { "id": "paint", "name": "Paint", "schedule": "07:30" }
+  ]
+}
