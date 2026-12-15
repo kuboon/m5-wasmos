@@ -3,8 +3,9 @@
 // - 画面・タッチ: espressif/m5stack_tab5 BSP（LVGL は使わない）
 // - Wi-Fi: ESP32-C6 を esp_hosted / esp_wifi_remote 経由で使う。2 つまで保存し、
 //          つながる方に自動で接続する（自宅 / テザリングの切り替え）
-// - 設定: USB シリアルのコマンド（wifi / update / reboot など）。help で一覧
+// - 設定: USB シリアルのコマンド（wifi / private / update / reboot など）。help で一覧
 // - アプリ: SPIFFS（パーティション "apps"）に manifest.json と <id>.cwasm を置く
+// - 音声: MP3 を HTTP で取りながら minimp3 でデコードし、BSP のスピーカー（ES8388）で鳴らす
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,7 @@
 #include "driver/usb_serial_jtag_vfs.h"
 #include "bsp/m5stack_tab5.h"
 #include "bsp/touch.h"
+#include "esp_codec_dev.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
@@ -40,6 +42,8 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "minimp3.h"
+#include "mp3_stream.h"
 #include "nvs_flash.h"
 #include "wasmos_hw.h"
 
@@ -556,16 +560,277 @@ void wasmos_hw_http_free(uint32_t handle) {
 }
 
 // ---------------------------------------------------------------------------
+// 音声（MP3 を url から取得しながら再生する。同時に 1 本だけ）
+//
+// スピーカーは BSP の bsp_audio_codec_speaker_init()（ES8388 + I2S、アンプは I/O エキスパンダの
+// SPK_EN）。取得とデコードは audio タスクが行い、メインループ（Rust）は待たない。
+// HTTP は esp_http_client を open / read で使う（http_task は応答を全部溜めるので使わない）。
+//
+// play / stop のたびに s_audio_gen を増やし、audio タスクは自分の世代が古くなったら黙って止める。
+// 終わり（自然終了・失敗）は世代が今のままのときだけ s_audio_ended に置く。なので stop と、
+// 次の play で置き換えたぶんの終わりは返らない。
+//
+// Tab5 のスピーカーは 1 つなので、ステレオは左右を混ぜ、いつも 2ch（同じ音）で出す
+
+#define AUDIO_HTTP_TIMEOUT_MS 10000
+#define AUDIO_MAX_REDIRECTS 5
+
+static esp_codec_dev_handle_t s_spk;
+static SemaphoreHandle_t s_audio_lock;
+static TaskHandle_t s_audio_task;
+static void *s_audio_work;     // mp3_stream のデコーダとバッファ
+static int16_t *s_audio_out;   // 2ch にしたもの
+static char *s_audio_url;      // 次に鳴らす url（audio タスクが取る）
+static volatile uint32_t s_audio_gen;
+static int s_audio_ended;      // 0: なし / 1: 最後まで / 2: 失敗
+static char s_audio_err[96];
+static volatile int s_audio_volume = 60;
+
+typedef struct {
+    uint32_t gen;
+    esp_http_client_handle_t http;
+    int64_t length, got;  // length は Content-Length（分からなければ 0）
+    bool open;            // コーデックを開いている
+    int hz, volume;
+} audio_ctx_t;
+
+static bool audio_cancelled(void *ctx) { return ((audio_ctx_t *)ctx)->gen != s_audio_gen; }
+
+static int audio_read(void *ctx, uint8_t *buf, int cap, char *err, size_t err_cap) {
+    audio_ctx_t *a = ctx;
+    int r = esp_http_client_read(a->http, (char *)buf, cap);
+    if (r < 0) {
+        snprintf(err, err_cap, "read failed");
+        return -1;
+    }
+    if (r == 0 && a->length > 0 && a->got < a->length) {
+        snprintf(err, err_cap, "connection closed");
+        return -1;
+    }
+    a->got += r;
+    return r;
+}
+
+static int audio_write(void *ctx, const int16_t *pcm, int samples, int channels, int hz, char *err,
+                       size_t err_cap) {
+    audio_ctx_t *a = ctx;
+    if (!a->open || a->hz != hz) {
+        if (a->open) esp_codec_dev_close(s_spk);
+        esp_codec_dev_sample_info_t fs = {
+            .bits_per_sample = 16,
+            .channel = 2,
+            .sample_rate = (uint32_t)hz,
+        };
+        a->open = esp_codec_dev_open(s_spk, &fs) == ESP_CODEC_DEV_OK;
+        if (!a->open) {
+            snprintf(err, err_cap, "codec open failed (%d Hz)", hz);
+            return -1;
+        }
+        a->hz = hz;
+        a->volume = -1;
+    }
+    int vol = s_audio_volume;
+    if (vol != a->volume) {
+        esp_codec_dev_set_out_vol(s_spk, vol);
+        esp_codec_dev_set_out_mute(s_spk, vol == 0);
+        a->volume = vol;
+    }
+    for (int i = 0; i < samples; i++) {
+        int16_t v = channels == 2 ? (int16_t)(((int)pcm[2 * i] + pcm[2 * i + 1]) / 2) : pcm[i];
+        s_audio_out[2 * i] = v;
+        s_audio_out[2 * i + 1] = v;
+    }
+    if (esp_codec_dev_write(s_spk, s_audio_out, samples * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
+        snprintf(err, err_cap, "codec write failed");
+        return -1;
+    }
+    return 0;
+}
+
+// url を開いて 200 の本文まで進める（リダイレクトは esp_https_ota と同じ手順で追う）
+static bool audio_open(audio_ctx_t *a, const char *url, char *err, size_t err_cap) {
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_GET,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = AUDIO_HTTP_TIMEOUT_MS,
+        .buffer_size = 4096,
+        .max_redirection_count = AUDIO_MAX_REDIRECTS,
+    };
+    a->http = esp_http_client_init(&cfg);
+    if (!a->http) {
+        snprintf(err, err_cap, "bad url");
+        return false;
+    }
+    for (int i = 0; i <= AUDIO_MAX_REDIRECTS; i++) {
+        esp_err_t e = esp_http_client_open(a->http, 0);
+        if (e != ESP_OK) {
+            snprintf(err, err_cap, "%s", esp_err_to_name(e));
+            return false;
+        }
+        a->length = esp_http_client_fetch_headers(a->http);
+        if (a->length < 0) {
+            snprintf(err, err_cap, "no response");
+            return false;
+        }
+        int status = esp_http_client_get_status_code(a->http);
+        if (status == 200) return true;
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            if (esp_http_client_set_redirection(a->http) != ESP_OK) break;
+            esp_http_client_flush_response(a->http, NULL);
+            continue;
+        }
+        snprintf(err, err_cap, "HTTP %d", status);
+        return false;
+    }
+    snprintf(err, err_cap, "too many redirects");
+    return false;
+}
+
+static mp3_stream_result_t audio_play_url(audio_ctx_t *a, const char *url, char *err, size_t err_cap) {
+    mp3_stream_result_t r = MP3_STREAM_ERROR;
+    if (audio_open(a, url, err, err_cap)) {
+        mp3_stream_io_t io = {
+            .ctx = a,
+            .read = audio_read,
+            .write = audio_write,
+            .cancelled = audio_cancelled,
+        };
+        r = mp3_stream_play(&io, s_audio_work, err, err_cap);
+    }
+    if (a->http) {
+        esp_http_client_close(a->http);
+        esp_http_client_cleanup(a->http);
+    }
+    if (a->open) esp_codec_dev_close(s_spk);
+    // 失敗でも、そのあいだに stop・play されていたら止められた扱い
+    if (r == MP3_STREAM_ERROR && audio_cancelled(a)) r = MP3_STREAM_CANCELLED;
+    return r;
+}
+
+static void audio_task(void *arg) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (;;) {
+            xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+            char *url = s_audio_url;
+            s_audio_url = NULL;
+            uint32_t gen = s_audio_gen;
+            xSemaphoreGive(s_audio_lock);
+            if (!url) break;
+
+            audio_ctx_t a = {.gen = gen};
+            char err[sizeof s_audio_err] = "";
+            mp3_stream_result_t r = audio_play_url(&a, url, err, sizeof err);
+            if (r == MP3_STREAM_ERROR) ESP_LOGW(TAG, "audio: %s: %s", url, err);
+            heap_caps_free(url);
+
+            xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+            if (r != MP3_STREAM_CANCELLED && gen == s_audio_gen) {
+                s_audio_ended = r == MP3_STREAM_OK ? 1 : 2;
+                strlcpy(s_audio_err, err, sizeof s_audio_err);
+            }
+            xSemaphoreGive(s_audio_lock);
+        }
+    }
+}
+
+static void audio_init(void) {
+    s_spk = bsp_audio_codec_speaker_init();
+    s_audio_lock = xSemaphoreCreateMutex();
+    s_audio_work = heap_caps_aligned_alloc(16, mp3_stream_work_size(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_audio_out = heap_caps_malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!s_spk || !s_audio_lock || !s_audio_work || !s_audio_out) {
+        ESP_LOGE(TAG, "audio init failed");
+        s_spk = NULL;
+        return;
+    }
+    // minimp3 はデコードのたびにスタックに十数 KB 使う。TLS（https）のぶんも見て大きめに PSRAM へ
+    if (xTaskCreatePinnedToCoreWithCaps(audio_task, "audio", 64 * 1024, NULL, 6, &s_audio_task, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "audio task failed");
+        s_audio_task = NULL;
+    }
+}
+
+int wasmos_hw_audio_play(const char *url) {
+    if (!s_spk || !s_audio_task) return -1;
+    char *u = dup_str(url);
+    if (!u) return -2;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    heap_caps_free(s_audio_url);
+    s_audio_url = u;
+    s_audio_gen++;
+    s_audio_ended = 0;
+    xSemaphoreGive(s_audio_lock);
+    xTaskNotifyGive(s_audio_task);
+    return 0;
+}
+
+void wasmos_hw_audio_stop(void) {
+    if (!s_audio_lock) return;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    heap_caps_free(s_audio_url);
+    s_audio_url = NULL;
+    s_audio_gen++;
+    s_audio_ended = 0;
+    xSemaphoreGive(s_audio_lock);
+}
+
+void wasmos_hw_audio_set_volume(int percent) {
+    s_audio_volume = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+}
+
+int wasmos_hw_audio_take_ended(char *err, size_t cap) {
+    if (!s_audio_lock) return 0;
+    xSemaphoreTake(s_audio_lock, portMAX_DELAY);
+    int r = s_audio_ended;
+    if (r == 2) strlcpy(err, s_audio_err, cap);
+    s_audio_ended = 0;
+    xSemaphoreGive(s_audio_lock);
+    return r;
+}
+
+// ---------------------------------------------------------------------------
 // USB シリアルのコマンド（1 行 1 コマンド。区切りは空白、行にタブがあればタブ）
 //
 //   wifi                     保存済み一覧
 //   wifi <0|1> <ssid> [pass] 保存（0: 自宅, 1: テザリング など。0 を先に試す）
 //   wifi <0|1> clear         消去
+//   private                  非公開ソースの設定を表示
+//   private <base-url> [min] 非公開ソースの base URL（と UTC からの時差・分）を保存
+//   private clear            非公開ソースを消去（時差はそのまま）
 //   update                   アプリを更新
 //   power                    充電の設定と電池の電圧・電流
 //   reboot
 //
 // SSID に空白がある（"xxx の iPhone" など）ときはタブ区切りで送る。サイトの書き込みページはそうする
+//
+// private はランチャーの storage（`<app>~<key>` のファイル。firmware/esp/rust/src/platform.rs の
+// storage_file）に直接書く。ランチャーは確認のたびに storage から読み直すので、次の確認から効く
+// （manifest の取り直しは数分おきなので、すぐ試すならランチャーを開き直す）。1 行は 200 バイトまで。Rust 側の storage_set はメモリに溜めて flush_storage で書くが、ランチャーは
+// この 2 つのキーを storage_set しないので上書きされることはない。SPIFFS の VFS はロックを
+// 持つので、Rust のタスクがほかのファイルを書いている最中でも壊れない。
+// 非公開ソースのアプリを本体に入れるのは update（firmware/esp/rust/src/update.rs が同じファイルを読む）
+
+#define PRIVATE_BASE_FILE "launcher~private_base"
+#define PRIVATE_OFFSET_FILE "launcher~utc_offset"
+
+// storage のファイルを文字列で表示する（無い・空なら "(none)"）
+static void print_storage_str(const char *label, const char *name) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (wasmos_hw_file_read(name, &buf, &len) == 0 && len > 0) {
+        printf("%s: %.*s\n", label, (int)len, (const char *)buf);
+    } else {
+        printf("%s: (none)\n", label);
+    }
+    if (buf) wasmos_hw_free(buf);
+}
+
+static int write_storage_str(const char *name, const char *value) {
+    return wasmos_hw_file_write(name, (const uint8_t *)value, strlen(value));
+}
 
 static void console_init(void) {
     // stdin をブロッキングで読めるように USB Serial/JTAG のドライバを入れる
@@ -607,6 +872,30 @@ static void console_task(void *arg) {
             } else {
                 printf("usage: wifi <0|1> <ssid> [password] | wifi <0|1> clear\n");
             }
+        } else if (!strcmp(argv[0], "private")) {
+            if (argc == 1) {
+                print_storage_str("private base", PRIVATE_BASE_FILE);
+                print_storage_str("utc offset (min)", PRIVATE_OFFSET_FILE);
+            } else if (!strcmp(argv[1], "clear")) {
+                if (write_storage_str(PRIVATE_BASE_FILE, "") == 0) {
+                    printf("private cleared\n");
+                } else {
+                    printf("private: write failed\n");
+                }
+            } else {
+                // 時差は分の 10 進（-720..840）。ランチャーは読めなければ既定の +540 を使う
+                char *end = NULL;
+                long offset = argc > 2 ? strtol(argv[2], &end, 10) : 0;
+                if (argc > 2 && (end == argv[2] || *end || offset < -720 || offset > 840)) {
+                    printf("usage: private <base-url> [utc-offset-min] | private clear\n");
+                } else if (write_storage_str(PRIVATE_BASE_FILE, argv[1]) != 0 ||
+                           (argc > 2 && write_storage_str(PRIVATE_OFFSET_FILE, argv[2]) != 0)) {
+                    printf("private: write failed\n");
+                } else {
+                    printf("private saved: %s\n", argv[1]);
+                    if (argc > 2) printf("utc offset saved: %ld\n", offset);
+                }
+            }
         } else if (!strcmp(argv[0], "update")) {
             s_update_requested = true;
             printf("update requested\n");
@@ -615,7 +904,7 @@ static void console_task(void *arg) {
         } else if (!strcmp(argv[0], "reboot")) {
             esp_restart();
         } else {
-            printf("commands: wifi, update, power, reboot\n");
+            printf("commands: wifi, private, update, power, reboot\n");
         }
     }
 }
@@ -635,6 +924,7 @@ void app_main(void) {
     display_init();
     power_init();
     power_report();
+    audio_init();
     storage_init();
 
     s_http_queue = xQueueCreate(HTTP_SLOTS, sizeof(int));

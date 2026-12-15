@@ -20,13 +20,15 @@ const outDir = join(root, "web/build/apps");
 const target = "wasm32-unknown-unknown";
 
 /** WIT の package。manifest に書き、ホストが互換性を判定する */
-const ABI = "wasmos:os@0.4.0";
+const ABI = "wasmos:os@0.5.0";
 
 interface WasmosMeta {
   name: string;
   description?: string;
   color?: string;
   hidden?: boolean;
+  /** 毎日この時刻（"HH:MM"、端末の現地時刻）にランチャーが起動する */
+  schedule?: string;
 }
 
 interface CargoPackage {
@@ -54,6 +56,8 @@ export interface ManifestApp {
   cwasm: string;
   cwasmSha256: string;
   cwasmSize: number;
+  /** 毎日この時刻（"HH:MM"、端末の現地時刻）にランチャーが起動する。無ければ起動しない */
+  schedule?: string;
 }
 
 export interface Manifest {
@@ -63,6 +67,20 @@ export interface Manifest {
   launcher: string;
   generatedAt: string;
   apps: ManifestApp[];
+}
+
+/** "HH:MM"（00:00〜23:59）を検査して 2 桁に揃える */
+function parseSchedule(id: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const m = typeof value === "string"
+    ? /^(\d{1,2}):(\d{2})$/.exec(value)
+    : null;
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+    throw new Error(
+      `${id}: schedule must be "HH:MM", got ${JSON.stringify(value)}`,
+    );
+  }
+  return `${m[1].padStart(2, "0")}:${m[2]}`;
 }
 
 async function cargo(...args: string[]): Promise<string> {
@@ -115,6 +133,7 @@ const entries: ManifestApp[] = [];
 for (const pkg of apps) {
   const meta = pkg.metadata!.wasmos!;
   const id = pkg.name;
+  const schedule = parseSchedule(id, meta.schedule);
   const core = await Deno.readFile(
     join(
       Deno.env.get("CARGO_TARGET_DIR") ?? join(root, "target"),
@@ -168,6 +187,7 @@ for (const pkg of apps) {
       new Uint8Array(await crypto.subtle.digest("SHA-256", cwasm)),
     ),
     cwasmSize: cwasm.byteLength,
+    ...(schedule ? { schedule } : {}),
   });
   console.log(
     `  ${id}: ${(component.byteLength / 1024).toFixed(1)} KiB, cwasm ${

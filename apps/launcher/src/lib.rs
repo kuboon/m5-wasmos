@@ -1,7 +1,13 @@
 //! ランチャー。インストール済みアプリをタイルで並べ、タップで起動する。
 //! 右上に電池の残量と充電・放電の電力を出す（電池が読めないときは出さない）。
 //! 下の「アプリを更新」でホームにアプリの更新を頼む。
+//! 前面にいる間、非公開ソースの manifest にある schedule の時刻を過ぎたアプリを
+//! 1 日 1 回起動する（schedule.rs）。非公開ソースの base URL と時差は、書き込みページから
+//! USB シリアルの `private` コマンドでランチャーの storage に書く（次にランチャーが起動したとき読む）。
 
+mod schedule;
+
+use schedule::Scheduler;
 use wasmos_sdk::color::{self, with_alpha};
 use wasmos_sdk::gfx::{measure_text, rect, Frame, TextAlign};
 use wasmos_sdk::power::{self, Battery, Flow};
@@ -24,6 +30,7 @@ struct Launcher {
     battery: Option<Battery>,
     battery_timer: u32,
     update: Button,
+    scheduler: Scheduler,
 }
 
 impl Launcher {
@@ -169,6 +176,8 @@ impl App for Launcher {
                 rect((w as i32 - 360) / 2, h as i32 - FOOTER + 24, 360, 72),
                 "アプリを更新",
             ),
+            // 戻ってすぐ（取りこぼしの回収）と、以後は定期的に
+            scheduler: Scheduler::new(1000),
         };
         let rows = (app.apps.len() as i32 + app.columns() - 1) / app.columns();
         app.scroll.max = HEADER + GAP + rows * (TILE + 56 + GAP) + FOOTER - app.height;
@@ -187,6 +196,15 @@ impl App for Launcher {
                     self.battery = b;
                     self.draw();
                 }
+                return;
+            }
+            Event::Timer(id) if id == self.scheduler.timer => {
+                self.scheduler.timer = system::set_timer(schedule::CHECK_MS);
+                self.scheduler.check(&self.apps);
+                return;
+            }
+            Event::Io => {
+                self.scheduler.on_io(&self.apps);
                 return;
             }
             _ => return,

@@ -28,6 +28,7 @@ pub mod bindings {
     });
 }
 
+pub mod audio;
 pub mod color;
 pub mod gfx;
 pub mod http;

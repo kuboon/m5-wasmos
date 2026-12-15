@@ -6,7 +6,7 @@
 /// モデルはイベント駆動: ホストが `init` を一度呼び、以後は `on-event` を呼ぶ。
 /// アプリはコールバックの中でブロックしない（wasi:http も非ブロッキングに使う）。
 /// こうするとホスト（実機 / ブラウザシミュレータ）がループと中断を握れる。
-package wasmos:os@0.4.0;
+package wasmos:os@0.5.0;
 
 interface types {
   /// 0xAARRGGBB
@@ -35,6 +35,11 @@ interface types {
     io,
     /// `gfx.load-image` のデコードが終わった（失敗時も来る。`image-size` が none なら失敗）
     image-ready(u32),
+    /// `audio.play` で始めた再生が終わった（ok）か、取得・デコードに失敗して止まった（err）。
+    /// `audio.stop` で止めたときや、次の `play` で置き換えたときは来ない。
+    /// 届くのはその時点で前面にいるアプリ。再生を頼んだアプリが既に終わっていれば、
+    /// 別のアプリ（ランチャーなど）に届くか捨てられる。気にしないアプリは無視してよい
+    audio-ended(result<_, string>),
   }
 }
 
@@ -133,11 +138,29 @@ interface storage {
   set: func(key: string, value: list<u8>) -> result<_, string>;
 }
 
+/// 音声の再生（MP3 のストリーム）。再生はホストの持ち物で、頼んだアプリが終わったり
+/// 別のアプリが前面に来ても止まらない（止めるのは `stop` か、次の `play`）。
+/// 同時に鳴らせるのは 1 本だけ
+interface audio {
+  /// url（http / https）を取得しながら再生する。今の再生は置き換える。
+  /// 始められなかったら err（取得やデコードの途中の失敗は `event.audio-ended(err)`）
+  play: func(url: string) -> result<_, string>;
+  /// 再生を止める（鳴っていなければ何もしない）
+  stop: func();
+  /// 音量 0..=100（100 を超える値は 100）。再生していなくても次の再生に効く
+  set-volume: func(percent: u8);
+  /// 今の音量
+  volume: func() -> u8;
+  /// 再生中の url（止まっていれば none）
+  playing: func() -> option<string>;
+}
+
 world app {
   import wasi:http/outgoing-handler@0.2.3;
   import gfx;
   import system;
   import storage;
+  import audio;
 
   use types.{event};
 

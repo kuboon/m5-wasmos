@@ -24,6 +24,9 @@ use crate::render::{Renderer, HEIGHT, WIDTH};
 /// riscv32 は 64bit atomic が無く epoch 割り込みが使えないので fuel にしている
 pub const CALLBACK_FUEL: u64 = 400_000_000;
 
+/// 起動時の音量（%）
+pub const AUDIO_DEFAULT_VOLUME: u8 = 60;
+
 #[derive(Clone)]
 pub struct AppMeta {
     pub id: String,
@@ -49,6 +52,9 @@ pub struct State<P: Platform> {
     pub(crate) apps: Vec<AppMeta>,
     pub(crate) launcher: String,
     pub(crate) current: String,
+    /// 再生中の url（音声はアプリを跨いで続くので start で消さない）
+    pub(crate) audio_url: Option<String>,
+    pub(crate) audio_volume: u8,
 }
 
 impl<P: Platform> State<P> {
@@ -106,6 +112,8 @@ impl<P: Platform> Runtime<P> {
             apps: Vec::new(),
             launcher: launcher.to_string(),
             current: String::new(),
+            audio_url: None,
+            audio_volume: AUDIO_DEFAULT_VOLUME,
         };
         let store = Store::new(&engine, state);
         Ok(Self {
@@ -239,10 +247,22 @@ impl<P: Platform> Runtime<P> {
         }
     }
 
-    /// タイマー・frame・HTTP の進捗をイベントにして配る。メインループから頻繁に呼ぶ
+    /// タイマー・frame・HTTP の進捗・音声の終了をイベントにして配る。メインループから頻繁に呼ぶ
     pub fn tick(&mut self) -> Result<()> {
+        // 音声はアプリと関係なく続くので、アプリがいなくても終わりは拾う（届け先が無ければ捨てる）
+        let ended = {
+            let s = self.state_mut();
+            let ended = s.p.audio_take_ended();
+            if ended.is_some() {
+                s.audio_url = None;
+            }
+            ended
+        };
         if self.app.is_none() {
             return Ok(());
+        }
+        if let Some(result) = ended {
+            self.dispatch(Event::AudioEnded(result))?;
         }
         let now = self.state().p.now_ms();
 

@@ -27,3 +27,15 @@ home
 wait 50
 tap 360 1220
 wait 50
+# 非公開ソースのスケジュール実行: 時刻（2026-12-04 08:00 JST）と private_base を入れ、
+# manifest をモックする。ランチャーに戻ると 07:30 の Paint が起動し（入っていないアプリは黙って飛ばす）、
+# もう一度戻っても同じ日には起動しない（ログの schedule: launch paint は 1 回）
+wall 1796338800000
+store launcher private_base http://192.168.1.10:8000/wasmos/
+mock http://192.168.1.10:8000/wasmos/manifest.json firmware/sim/private.json
+home
+wait 1500
+shot /tmp/wasmos-4-scheduled.png
+home
+wait 1500
+shot /tmp/wasmos-5-launcher-after-schedule.png

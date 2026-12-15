@@ -67,9 +67,7 @@ pub(crate) const LAUNCHER: &str = "launcher";
 const SLEEP_AFTER_MS: u64 = 60_000;
 
 fn load_installed() -> Vec<AppMeta> {
-    update::local_manifest()
-        .map(|m| m.apps.iter().map(|a| a.meta()).collect())
-        .unwrap_or_default()
+    update::installed().iter().map(|a| a.meta()).collect()
 }
 
 fn load_cwasm(id: &str) -> Option<Vec<u8>> {
@@ -113,7 +111,16 @@ fn run_update(rt: &mut Runtime<EspPlatform>) {
     rt.platform().flush_storage();
     let result = update::run(rt);
     let (title, detail) = match &result {
-        Ok(n) => ("更新しました", alloc::format!("{n} 個のアプリを取得")),
+        Ok(o) => (
+            "更新しました",
+            match &o.private_error {
+                None => alloc::format!("{} 個のアプリを取得", o.fetched),
+                Some(_) => alloc::format!(
+                    "{} 個のアプリを取得（非公開ソースには届きませんでした）",
+                    o.fetched
+                ),
+            },
+        ),
         Err(e) => ("更新できませんでした", e.clone()),
     };
     hw::log(&alloc::format!("update: {title} {detail}"));

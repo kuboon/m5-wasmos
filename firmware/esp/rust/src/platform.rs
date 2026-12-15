@@ -54,7 +54,7 @@ impl EspPlatform {
 
 /// storage のファイル名。`<id>.cwasm` や manifest.json と重ならないよう `~` で区切る。
 /// SPIFFS の名前は 32 バイトまで（先頭の / と書き込み中の .t を含む）
-fn storage_file(app: &str, key: &str) -> Option<String> {
+pub(crate) fn storage_file(app: &str, key: &str) -> Option<String> {
     (app.len() + key.len() <= 27).then(|| alloc::format!("{app}~{key}"))
 }
 
@@ -89,6 +89,24 @@ impl Platform for EspPlatform {
         // ここではメモリに置くだけ（アプリが終わっても残る）。書くのは flush_storage
         self.pending.insert(name, value);
         Ok(())
+    }
+
+    // 取得・デコード・再生は C 側の audio タスク（firmware/esp/main/main.c）
+    fn audio_play(&mut self, url: &str) -> Result<(), String> {
+        if hw::audio_play(url) {
+            Ok(())
+        } else {
+            Err("audio is not available".into())
+        }
+    }
+    fn audio_stop(&mut self) {
+        hw::audio_stop();
+    }
+    fn audio_set_volume(&mut self, percent: u8) {
+        hw::audio_set_volume(percent);
+    }
+    fn audio_take_ended(&mut self) -> Option<Result<(), String>> {
+        hw::audio_take_ended()
     }
 
     fn http_start(&mut self, req: HttpRequest) -> u32 {
