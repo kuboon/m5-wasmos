@@ -566,32 +566,58 @@ void wasmos_hw_http_free(uint32_t handle) {
 // SPK_EN）。取得とデコードは audio タスクが行い、メインループ（Rust）は待たない。
 // HTTP は esp_http_client を open / read で使う（http_task は応答を全部溜めるので使わない）。
 //
+// デコード済み PCM は PSRAM のリングバッファ（数秒分）に溜め、書き込み専用タスクが
+// スピーカーへ流す。取得・デコードと書き込みを同じタスクで直列にやると、HTTP 読み取りが
+// 詰まったあいだ I2S の DMA バッファ（数十 ms）が空になって音がプツプツ切れるため。
+// 再生中は Wi-Fi の省電力も切る（読み取り遅延のスパイクを減らす）。
+//
 // play / stop のたびに s_audio_gen を増やし、audio タスクは自分の世代が古くなったら黙って止める。
+// リングの中身も世代で持ち、古い世代の音は writer が捨てて鳴らさない。
 // 終わり（自然終了・失敗）は世代が今のままのときだけ s_audio_ended に置く。なので stop と、
-// 次の play で置き換えたぶんの終わりは返らない。
+// 次の play で置き換えたぶんの終わりは返らない。自然終了はリングを鳴らし切ってから終わりにする。
 //
 // Tab5 のスピーカーは 1 つなので、ステレオは左右を混ぜ、いつも 2ch（同じ音）で出す
 
 #define AUDIO_HTTP_TIMEOUT_MS 10000
 #define AUDIO_MAX_REDIRECTS 5
+// リングバッファの容量（2ch 1 フレーム単位）。48kHz で 4 秒ぶん。低いレートではその分長く持つ
+#define AUDIO_RING_FRAMES (48000 * 4)
+// writer が 1 回にスピーカーへ書くフレーム数。stop 後に漏れる古い音はこの長さまで（48kHz で約 11ms）
+#define AUDIO_WRITE_FRAMES 512
 
 static esp_codec_dev_handle_t s_spk;
 static SemaphoreHandle_t s_audio_lock;
 static TaskHandle_t s_audio_task;
+static TaskHandle_t s_audio_writer;
 static void *s_audio_work;     // mp3_stream のデコーダとバッファ
-static int16_t *s_audio_out;   // 2ch にしたもの
+static int16_t *s_audio_tmp;   // デコード結果を 2ch に直す作業用（audio タスク）
+static int16_t *s_audio_out;   // リングから取り出してスピーカーへ書く分（writer タスク）
 static char *s_audio_url;      // 次に鳴らす url（audio タスクが取る）
 static volatile uint32_t s_audio_gen;
 static int s_audio_ended;      // 0: なし / 1: 最後まで / 2: 失敗
 static char s_audio_err[96];
 static volatile int s_audio_volume = 60;
 
+// PCM リングバッファ。s_ring_lock で守る。満杯・空の待ちは二値セマフォで知らせる
+// （取りこぼしても 20ms のタイムアウトで見直すので、通知は「変わったかも」でよい）
+static int16_t *s_ring;  // AUDIO_RING_FRAMES * 2ch
+static SemaphoreHandle_t s_ring_lock;
+static SemaphoreHandle_t s_ring_data;   // リングにデータが入った・状態が変わった
+static SemaphoreHandle_t s_ring_space;  // リングに空きができた・状態が変わった
+static SemaphoreHandle_t s_ring_done;   // writer がその世代の後始末を終えた
+static size_t s_ring_head, s_ring_tail, s_ring_count;  // フレーム単位
+static uint32_t s_ring_gen;   // リングに入っている音の世代（0: なし）
+static int s_ring_hz;         // リングに入っている音のサンプルレート
+static bool s_ring_eof;       // producer が最後まで入れた（鳴らし切ったら終わり）
+static bool s_ring_discard;   // 失敗したので残りを鳴らさず捨てる
+static bool s_ring_codec_err; // writer 側でコーデックが開けなかった・書けなかった
+static uint32_t s_writer_gen; // writer が今扱っている世代（0: 待機中）
+
 typedef struct {
     uint32_t gen;
     esp_http_client_handle_t http;
     int64_t length, got;  // length は Content-Length（分からなければ 0）
-    bool open;            // コーデックを開いている
-    int hz, volume;
+    int hz;
 } audio_ctx_t;
 
 static bool audio_cancelled(void *ctx) { return ((audio_ctx_t *)ctx)->gen != s_audio_gen; }
@@ -611,38 +637,52 @@ static int audio_read(void *ctx, uint8_t *buf, int cap, char *err, size_t err_ca
     return r;
 }
 
+// デコード結果（1ch/2ch）を 2ch に直してリングへ入れる。満杯なら空くまで待つ
 static int audio_write(void *ctx, const int16_t *pcm, int samples, int channels, int hz, char *err,
                        size_t err_cap) {
     audio_ctx_t *a = ctx;
-    if (!a->open || a->hz != hz) {
-        if (a->open) esp_codec_dev_close(s_spk);
-        esp_codec_dev_sample_info_t fs = {
-            .bits_per_sample = 16,
-            .channel = 2,
-            .sample_rate = (uint32_t)hz,
-        };
-        a->open = esp_codec_dev_open(s_spk, &fs) == ESP_CODEC_DEV_OK;
-        if (!a->open) {
-            snprintf(err, err_cap, "codec open failed (%d Hz)", hz);
-            return -1;
-        }
-        a->hz = hz;
-        a->volume = -1;
-    }
-    int vol = s_audio_volume;
-    if (vol != a->volume) {
-        esp_codec_dev_set_out_vol(s_spk, vol);
-        esp_codec_dev_set_out_mute(s_spk, vol == 0);
-        a->volume = vol;
-    }
     for (int i = 0; i < samples; i++) {
         int16_t v = channels == 2 ? (int16_t)(((int)pcm[2 * i] + pcm[2 * i + 1]) / 2) : pcm[i];
-        s_audio_out[2 * i] = v;
-        s_audio_out[2 * i + 1] = v;
+        s_audio_tmp[2 * i] = v;
+        s_audio_tmp[2 * i + 1] = v;
     }
-    if (esp_codec_dev_write(s_spk, s_audio_out, samples * 2 * (int)sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
-        snprintf(err, err_cap, "codec write failed");
-        return -1;
+    int done = 0;
+    while (done < samples) {
+        xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+        if (a->gen != s_audio_gen || s_ring_gen != a->gen) {
+            xSemaphoreGive(s_ring_lock);
+            snprintf(err, err_cap, "cancelled");
+            return -1;
+        }
+        if (s_ring_codec_err) {
+            xSemaphoreGive(s_ring_lock);
+            snprintf(err, err_cap, "codec write failed");
+            return -1;
+        }
+        if (s_ring_hz != 0 && s_ring_hz != hz && s_ring_count > 0) {
+            // サンプルレートが変わる。古いレートの分を鳴らし切ってから入れる
+            xSemaphoreGive(s_ring_lock);
+            xSemaphoreTake(s_ring_space, pdMS_TO_TICKS(20));
+            continue;
+        }
+        s_ring_hz = hz;
+        size_t free_frames = AUDIO_RING_FRAMES - s_ring_count;
+        size_t n = (size_t)(samples - done) < free_frames ? (size_t)(samples - done) : free_frames;
+        if (n > 0) {
+            size_t first = AUDIO_RING_FRAMES - s_ring_tail;
+            if (first > n) first = n;
+            memcpy(s_ring + s_ring_tail * 2, s_audio_tmp + done * 2, first * 2 * sizeof(int16_t));
+            if (n > first) {
+                memcpy(s_ring, s_audio_tmp + (done + (int)first) * 2,
+                       (n - first) * 2 * sizeof(int16_t));
+            }
+            s_ring_tail = (s_ring_tail + n) % AUDIO_RING_FRAMES;
+            s_ring_count += n;
+            done += (int)n;
+        }
+        xSemaphoreGive(s_ring_lock);
+        xSemaphoreGive(s_ring_data);
+        if (done < samples) xSemaphoreTake(s_ring_space, pdMS_TO_TICKS(20));
     }
     return 0;
 }
@@ -687,7 +727,120 @@ static bool audio_open(audio_ctx_t *a, const char *url, char *err, size_t err_ca
     return false;
 }
 
+// リングから取り出してスピーカーへ流す。コーデックの開閉と音量はここだけで触る
+static void audio_writer_task(void *arg) {
+    bool open = false;
+    int hz = 0, volume = -1;
+    for (;;) {
+        xSemaphoreTake(s_ring_data, pdMS_TO_TICKS(100));
+
+        xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+        uint32_t gen = s_ring_gen;
+        bool stale = gen != 0 && (gen != s_audio_gen || s_ring_discard || s_ring_codec_err);
+        bool drained = gen != 0 && s_ring_count == 0 && s_ring_eof;
+        size_t n = 0;
+        int ring_hz = s_ring_hz;
+        if (gen != 0 && !stale && s_ring_count > 0) {
+            n = s_ring_count < AUDIO_WRITE_FRAMES ? s_ring_count : AUDIO_WRITE_FRAMES;
+            size_t first = AUDIO_RING_FRAMES - s_ring_head;
+            if (first > n) first = n;
+            memcpy(s_audio_out, s_ring + s_ring_head * 2, first * 2 * sizeof(int16_t));
+            if (n > first) {
+                memcpy(s_audio_out + first * 2, s_ring, (n - first) * 2 * sizeof(int16_t));
+            }
+            s_ring_head = (s_ring_head + n) % AUDIO_RING_FRAMES;
+            s_ring_count -= n;
+            s_writer_gen = gen;
+        }
+        if (stale || drained) {
+            // 世代の後始末。古い音は捨て、鳴らし切った分はここで終わり
+            s_ring_head = s_ring_tail = s_ring_count = 0;
+            s_ring_gen = 0;
+            s_ring_hz = 0;
+            s_ring_eof = false;
+            s_ring_discard = false;
+            s_writer_gen = 0;
+        }
+        xSemaphoreGive(s_ring_lock);
+        xSemaphoreGive(s_ring_space);
+
+        if (stale || drained) {
+            if (open) {
+                esp_codec_dev_close(s_spk);
+                open = false;
+                hz = 0;
+                volume = -1;
+            }
+            xSemaphoreGive(s_ring_done);
+            continue;
+        }
+        if (n == 0) continue;
+
+        if (!open || hz != ring_hz) {
+            if (open) esp_codec_dev_close(s_spk);
+            esp_codec_dev_sample_info_t fs = {
+                .bits_per_sample = 16,
+                .channel = 2,
+                .sample_rate = (uint32_t)ring_hz,
+            };
+            open = esp_codec_dev_open(s_spk, &fs) == ESP_CODEC_DEV_OK;
+            if (!open) {
+                ESP_LOGW(TAG, "audio: codec open failed (%d Hz)", ring_hz);
+                xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+                s_ring_codec_err = true;
+                xSemaphoreGive(s_ring_lock);
+                xSemaphoreGive(s_ring_data);
+                continue;
+            }
+            hz = ring_hz;
+            volume = -1;
+        }
+        int vol = s_audio_volume;
+        if (vol != volume) {
+            esp_codec_dev_set_out_vol(s_spk, vol);
+            esp_codec_dev_set_out_mute(s_spk, vol == 0);
+            volume = vol;
+        }
+        if (esp_codec_dev_write(s_spk, s_audio_out, (int)n * 2 * (int)sizeof(int16_t)) !=
+            ESP_CODEC_DEV_OK) {
+            ESP_LOGW(TAG, "audio: codec write failed");
+            xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+            s_ring_codec_err = true;
+            xSemaphoreGive(s_ring_lock);
+            xSemaphoreGive(s_ring_data);
+        }
+        // まだ残っていれば待たずに次へ
+        xSemaphoreGive(s_ring_data);
+    }
+}
+
 static mp3_stream_result_t audio_play_url(audio_ctx_t *a, const char *url, char *err, size_t err_cap) {
+    // 前の世代の後始末（writer の捨て・閉じ）が終わるまで待ってからリングを自分の世代にする。
+    // これで stop・差し替えのあとに古い音が漏れない
+    for (;;) {
+        xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+        bool busy = s_writer_gen != 0 && s_writer_gen != a->gen;
+        bool leftover = s_ring_gen != 0 && s_ring_gen != a->gen;
+        xSemaphoreGive(s_ring_lock);
+        if (!busy && !leftover) break;
+        if (audio_cancelled(a)) return MP3_STREAM_CANCELLED;
+        xSemaphoreGive(s_ring_data);
+        xSemaphoreTake(s_ring_done, pdMS_TO_TICKS(20));
+    }
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    s_ring_head = s_ring_tail = s_ring_count = 0;
+    s_ring_gen = a->gen;
+    s_ring_hz = 0;
+    s_ring_eof = false;
+    s_ring_discard = false;
+    s_ring_codec_err = false;
+    xSemaphoreGive(s_ring_lock);
+
+    // 再生中は Wi-Fi 省電力を切る。終わったら元の設定に戻す
+    wifi_ps_type_t ps_prev = WIFI_PS_MIN_MODEM;
+    esp_wifi_get_ps(&ps_prev);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
     mp3_stream_result_t r = MP3_STREAM_ERROR;
     if (audio_open(a, url, err, err_cap)) {
         mp3_stream_io_t io = {
@@ -701,10 +854,38 @@ static mp3_stream_result_t audio_play_url(audio_ctx_t *a, const char *url, char 
     if (a->http) {
         esp_http_client_close(a->http);
         esp_http_client_cleanup(a->http);
+        a->http = NULL;
     }
-    if (a->open) esp_codec_dev_close(s_spk);
     // 失敗でも、そのあいだに stop・play されていたら止められた扱い
     if (r == MP3_STREAM_ERROR && audio_cancelled(a)) r = MP3_STREAM_CANCELLED;
+
+    // writer に終わりを伝える。自然終了は鳴らし切り、失敗・キャンセルは残りを捨てる
+    xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+    if (s_ring_gen == a->gen) {
+        if (r == MP3_STREAM_OK) {
+            s_ring_eof = true;
+        } else {
+            s_ring_discard = true;
+        }
+    }
+    xSemaphoreGive(s_ring_lock);
+    xSemaphoreGive(s_ring_data);
+
+    // writer の後始末（鳴らし切り・コーデック閉じ）が済むまで待つ。
+    // 途中で stop・次の play が来たら、後始末は writer と次の世代に任せて抜ける
+    for (;;) {
+        xSemaphoreTake(s_ring_lock, portMAX_DELAY);
+        bool mine = s_ring_gen == a->gen;
+        xSemaphoreGive(s_ring_lock);
+        if (!mine) break;
+        if (audio_cancelled(a)) {
+            if (r == MP3_STREAM_OK) r = MP3_STREAM_CANCELLED;
+            break;
+        }
+        xSemaphoreTake(s_ring_done, pdMS_TO_TICKS(20));
+    }
+
+    esp_wifi_set_ps(ps_prev);
     return r;
 }
 
@@ -738,9 +919,16 @@ static void audio_task(void *arg) {
 static void audio_init(void) {
     s_spk = bsp_audio_codec_speaker_init();
     s_audio_lock = xSemaphoreCreateMutex();
+    s_ring_lock = xSemaphoreCreateMutex();
+    s_ring_data = xSemaphoreCreateBinary();
+    s_ring_space = xSemaphoreCreateBinary();
+    s_ring_done = xSemaphoreCreateBinary();
     s_audio_work = heap_caps_aligned_alloc(16, mp3_stream_work_size(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_audio_out = heap_caps_malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!s_spk || !s_audio_lock || !s_audio_work || !s_audio_out) {
+    s_audio_tmp = heap_caps_malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_audio_out = heap_caps_malloc(AUDIO_WRITE_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    s_ring = heap_caps_malloc((size_t)AUDIO_RING_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!s_spk || !s_audio_lock || !s_ring_lock || !s_ring_data || !s_ring_space || !s_ring_done ||
+        !s_audio_work || !s_audio_tmp || !s_audio_out || !s_ring) {
         ESP_LOGE(TAG, "audio init failed");
         s_spk = NULL;
         return;
@@ -750,11 +938,19 @@ static void audio_init(void) {
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "audio task failed");
         s_audio_task = NULL;
+        return;
+    }
+    // 書き込みは取得・デコードに邪魔されないよう別コアで。優先度は audio と同じ
+    if (xTaskCreatePinnedToCoreWithCaps(audio_writer_task, "audio_out", 16 * 1024, NULL, 6,
+                                        &s_audio_writer, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "audio writer task failed");
+        s_audio_writer = NULL;
     }
 }
 
 int wasmos_hw_audio_play(const char *url) {
-    if (!s_spk || !s_audio_task) return -1;
+    if (!s_spk || !s_audio_task || !s_audio_writer) return -1;
     char *u = dup_str(url);
     if (!u) return -2;
     xSemaphoreTake(s_audio_lock, portMAX_DELAY);
@@ -763,6 +959,8 @@ int wasmos_hw_audio_play(const char *url) {
     s_audio_gen++;
     s_audio_ended = 0;
     xSemaphoreGive(s_audio_lock);
+    // writer にも知らせて、古い世代の残りをすぐ捨てさせる
+    xSemaphoreGive(s_ring_data);
     xTaskNotifyGive(s_audio_task);
     return 0;
 }
@@ -775,6 +973,7 @@ void wasmos_hw_audio_stop(void) {
     s_audio_gen++;
     s_audio_ended = 0;
     xSemaphoreGive(s_audio_lock);
+    if (s_ring_data) xSemaphoreGive(s_ring_data);
 }
 
 void wasmos_hw_audio_set_volume(int percent) {
